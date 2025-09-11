@@ -14,10 +14,15 @@ This directory contains configuration files for training MedusaFlow models on di
 - **Dataset**: MOAD dataset
 - **Purpose**: Specific configuration for protein-ligand docking
 
-### 3. `train_moad_design.yml`
-- **Task**: Design
+### 3. `train_moad_design3.yml`
+- **Task**: Design3 (3D)
 - **Dataset**: MOAD dataset
-- **Purpose**: Specific configuration for protein-ligand design
+- **Purpose**: Specific configuration for 3D protein-ligand design
+
+### 4. `train_moad_design2.yml`
+- **Task**: Design2 (2D)
+- **Dataset**: MOAD dataset
+- **Purpose**: Specific configuration for 2D protein-ligand design
 
 ## Configuration Structure
 
@@ -35,7 +40,7 @@ All configuration files are organized into the following sections:
 - `resume`: Path to checkpoint for resuming training
 
 ### Dataset Settings
-- `dataset_type`: Task type (`docking` or `design`)
+- `dataset`: Task type (`docking`, `design3`, or `design2`)
 - `table_name`: Database table name for loading data
 
 ### Model Settings
@@ -77,9 +82,14 @@ All configuration files are organized into the following sections:
 python train_medusa_flow.py --config configs/train_moad_docking.yml
 ```
 
-### Training Design Model
+### Training Design3 Model
 ```bash
-python train_medusa_flow.py --config configs/train_moad_design.yml
+python train_medusa_flow.py --config configs/train_moad_design3.yml
+```
+
+### Training Design2 Model
+```bash
+python train_medusa_flow.py --config configs/train_moad_design2.yml
 ```
 
 ### Using Default Configuration
@@ -91,6 +101,8 @@ python train_medusa_flow.py --config configs/train_moad.yml
 You can override any parameter from the command line:
 ```bash
 python train_medusa_flow.py --config configs/train_moad_docking.yml --lr 1e-4 --batch_size 32
+python train_medusa_flow.py --config configs/train_moad_design3.yml --lr 1e-4 --batch_size 32
+python train_medusa_flow.py --config configs/train_moad_design2.yml --lr 1e-4 --batch_size 32
 ```
 
 ### WandB Configuration
@@ -111,17 +123,23 @@ python train_medusa_flow.py --config configs/train_moad_docking.yml --no_wandb
 
 ## Key Differences Between Tasks
 
-### Docking Task (`dataset_type: docking`)
+### Docking Task (`dataset: docking`)
 - Merges protein and ligand into a single graph
 - Uses concatenated protein/ligand one-hots for `node_attr`
 - Includes backbone edges for proteins
 - Cross-edges between protein and ligand without distance information
 
-### Design Task (`dataset_type: design`)
-- Keeps protein and ligand as separate graphs
+### Design3 Task (`dataset: design3`)
+- 3D design task with distance features
 - Uses concatenated protein/ligand one-hots for `one_hot`
 - Sets `node_attr` to all ones
-- Ligand internal edges are fully connected with `edge_attr=1`
+- Ligand internal edges are fully connected with distance and bond features
+
+### Design2 Task (`dataset: design2`)
+- 2D design task without distance features
+- Uses concatenated protein/ligand one-hots for `one_hot`
+- Sets `node_attr` to all ones
+- Ligand internal edges are fully connected with bond features only
 
 ## Database Integration
 

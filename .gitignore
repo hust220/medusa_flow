@@ -23,3 +23,8 @@ wandb_api_key.txt
 
 /tests/*
 !/tests/**/*.py
+
+DeFoG
+*_trajectory.pdb
+*_output.sdf
+

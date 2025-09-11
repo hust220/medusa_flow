@@ -34,6 +34,7 @@ class GCL(nn.Module):
                  hidden_nf,
                  in_node_nf, out_node_nf, 
                  in_edge_nf, out_edge_nf,
+                 node_attr_nf, edge_attr_nf,
                  normalization_factor, 
                  aggregation_method,
                  activation,
@@ -47,7 +48,7 @@ class GCL(nn.Module):
         self.bidirectional = bidirectional
 
         self.edge_mlp = nn.Sequential(
-            nn.Linear(in_node_nf+in_node_nf+in_edge_nf, hidden_nf),
+            nn.Linear(in_node_nf+in_node_nf+in_edge_nf+edge_attr_nf, hidden_nf),
             nn.LayerNorm(hidden_nf),
             activation,
             nn.Linear(hidden_nf, out_edge_nf),
@@ -55,14 +56,14 @@ class GCL(nn.Module):
 
         if normalization is None:
             self.node_mlp = nn.Sequential(
-                nn.Linear(in_node_nf+out_edge_nf, hidden_nf),
+                nn.Linear(in_node_nf+out_edge_nf+node_attr_nf, hidden_nf),
                 nn.LayerNorm(hidden_nf),
                 activation,
                 nn.Linear(hidden_nf, out_node_nf)
             )
         elif normalization == 'batch_norm':
             self.node_mlp = nn.Sequential(
-                nn.Linear(in_node_nf+out_edge_nf, hidden_nf),
+                nn.Linear(in_node_nf+out_edge_nf+node_attr_nf, hidden_nf),
                 nn.BatchNorm1d(hidden_nf),
                 activation,
                 nn.Linear(hidden_nf, out_node_nf),
@@ -75,9 +76,9 @@ class GCL(nn.Module):
             self.att_mlp = nn.Linear(hidden_nf, 1)
             # self.att_mlp = nn.Sequential(nn.Linear(hidden_nf, 1), nn.Sigmoid())
 
-    def edge_model(self, source, target, edge_feat):
-        out = torch.cat([source, target, edge_feat], dim=1)
-        # out: (B*N_EDGES, in_node_nf+in_node_nf+in_edge_nf)
+    def edge_model(self, source, target, edge_feat, edge_attr):
+        out = torch.cat([source, target, edge_feat, edge_attr], dim=1)
+        # out: (B*N_EDGES, in_node_nf+in_node_nf+in_edge_nf+edge_attr_nf)
         # mij: (B*N_EDGES, hidden_nf)
         mij = self.edge_mlp(out)
 
@@ -90,7 +91,7 @@ class GCL(nn.Module):
         return mij, att_logits
 
     # edge_index: (2, E)
-    def node_model(self, h, edge_index, edge_feat, att_logits):
+    def node_model(self, h, edge_index, edge_feat, att_logits, node_attr):
         row, col = edge_index
         num_nodes = h.size(0)
 
@@ -116,18 +117,18 @@ class GCL(nn.Module):
                 # Combine incoming and outgoing messages
                 agg = agg + agg_col
 
-        agg = torch.cat([h, agg], dim=1)
+        agg = torch.cat([h, agg, node_attr], dim=1)
 
-        # agg: (B*N, in_node_nf+out_edge_nf)
+        # agg: (B*N, in_node_nf+out_edge_nf+node_attr_nf)
         # out: (B*N, out_node_nf)
         out = h + self.node_mlp(agg)
         return out
 
-    def forward(self, h, edge_index, edge_feat, node_mask, edge_mask):
+    def forward(self, h, edge_index, edge_feat, node_attr, edge_attr, node_mask, edge_mask):
         row, col = edge_index
-        edge_feat, att_logits = self.edge_model(h[row], h[col], edge_feat)
+        edge_feat, att_logits = self.edge_model(h[row], h[col], edge_feat, edge_attr)
         edge_feat = edge_feat * edge_mask
-        h = self.node_model(h, edge_index, edge_feat, att_logits)
+        h = self.node_model(h, edge_index, edge_feat, att_logits, node_attr)
         h = h * node_mask
         return h, edge_feat, att_logits
 
@@ -210,8 +211,10 @@ class EquivariantBlock(nn.Module):
 
         self.gcl = GCL(
             hidden_nf=hidden_nf,
-            in_node_nf=in_node_nf+node_attr_nf, out_node_nf=out_node_nf,
-            in_edge_nf=in_edge_nf+edge_attr_nf+1, out_edge_nf=out_edge_nf,
+            in_node_nf=in_node_nf, out_node_nf=out_node_nf,
+            in_edge_nf=in_edge_nf, out_edge_nf=out_edge_nf,
+            node_attr_nf=node_attr_nf,
+            edge_attr_nf=edge_attr_nf+1,
             activation=activation,
             attention=attention,
             normalization_factor=self.normalization_factor,
@@ -235,19 +238,14 @@ class EquivariantBlock(nn.Module):
             self.to('cpu')
 
     def forward(self, h, x, edge_index, edge_feat, node_mask, edge_mask, node_attr=None, edge_attr=None):
-        if node_attr is not None:
-            h = torch.cat([h, node_attr], dim=1)
-
         # distances: (B*N_EDGES, 1), coord_diff: (B*N_EDGES, 3)
         distances, coord_diff = coord2diff(x, edge_index, norm_constant=self.norm_constant)
-        edge_feat = torch.cat([distances, edge_feat], dim=1)
-        if edge_attr is not None:
-            edge_feat = torch.cat([edge_feat, edge_attr], dim=1)
+        edge_attr = torch.cat([distances, edge_attr], dim=1)
         
-        # h: (B*N, in_node_nf+node_attr_nf) => (B*N, out_node_nf)
-        # edge_feat: (B*N_EDGES, in_edge_nf+edge_attr_nf+1) => (B*N_EDGES, out_edge_nf)
         h, edge_feat, att_logits = self.gcl(
             h, edge_index, edge_feat, 
+            node_attr=node_attr,
+            edge_attr=edge_attr,
             node_mask=node_mask, 
             edge_mask=edge_mask
         )
@@ -274,8 +272,8 @@ class EGNN(nn.Module):
         self.n_layers = kwargs['n_layers']
         self.normalization_factor = kwargs['normalization_factor']
         self.aggregation_method = kwargs['aggregation_method']
-        dataset = kwargs['dataset']
-        hidden_nf = kwargs['hidden_nf']
+        dataset = kwargs['dataset_class']
+        hidden_nf = kwargs['nf']
         in_node_nf = dataset.node_nf + 1
         out_node_nf = dataset.node_nf
         in_edge_nf = dataset.edge_nf
@@ -357,6 +355,93 @@ class EGNN(nn.Module):
 
         return h, x, edge_feat
 
+class GNN(nn.Module):
+    def __init__(self, **kwargs):
+        super(GNN, self).__init__()
+
+        self.device = kwargs['device']
+        self.n_layers = kwargs['n_layers']
+        self.normalization_factor = kwargs['normalization_factor']
+        self.aggregation_method = kwargs['aggregation_method']
+        hidden_nf = kwargs['hidden_nf']
+        in_node_nf = kwargs['in_node_nf'] + 1
+        out_node_nf = kwargs['out_node_nf']
+        in_edge_nf = kwargs['in_edge_nf']
+        out_edge_nf = kwargs['out_edge_nf']
+        node_attr_nf = kwargs['node_attr_nf']
+        edge_attr_nf = kwargs['edge_attr_nf']
+        attention = kwargs['attention']
+        bidirectional = kwargs['bidirectional']
+
+        self.node_type_embedding = nn.Embedding(2, hidden_nf)
+
+        self.node_embedding = nn.Linear(in_node_nf + node_attr_nf + hidden_nf, hidden_nf)
+        self.edge_embedding = nn.Linear(in_edge_nf + edge_attr_nf, hidden_nf)
+        self.node_embedding_out = nn.Linear(hidden_nf, out_node_nf)
+        self.edge_embedding_out = nn.Linear(hidden_nf, out_edge_nf)
+
+        for i in range(0, self.n_layers):
+            self.add_module(
+                "g_block_%d" % i,
+                GCL(
+                    hidden_nf=hidden_nf,
+                    in_node_nf=hidden_nf,
+                    out_node_nf=hidden_nf,
+                    in_edge_nf=hidden_nf,
+                    out_edge_nf=hidden_nf,
+                    node_attr_nf=node_attr_nf,
+                    edge_attr_nf=edge_attr_nf,
+                    activation=nn.SiLU(),
+                    attention=attention,
+                    normalization_factor=self.normalization_factor,
+                    aggregation_method=self.aggregation_method,
+                    bidirectional=bidirectional,
+                ),
+            )
+
+        if torch.cuda.is_available():
+            self.to(self.device)
+        else:
+            self.to('cpu')
+
+    def forward(self, h, edge_index, edge_feat, node_mask, edge_mask, edge_attr=None, node_attr=None, node_sample_mask=None, edge_sample_mask=None):
+        if node_sample_mask is None:
+            node_sample_mask = node_mask
+        if edge_sample_mask is None:
+            edge_sample_mask = edge_mask
+
+        node_types = node_sample_mask.squeeze(-1).long()
+        type_embedding = self.node_type_embedding(node_types)
+        h = torch.cat([h, type_embedding], dim=1)
+
+        if node_attr is not None:
+            h = torch.cat([h, node_attr], dim=1)
+
+        if edge_attr is not None:
+            edge_feat = torch.cat([edge_feat, edge_attr], dim=1)
+
+        h = self.node_embedding(h)
+        edge_feat = self.edge_embedding(edge_feat)
+
+        for i in range(0, self.n_layers):
+            h, edge_feat, _ = self._modules["g_block_%d" % i](
+                h,
+                edge_index,
+                edge_feat,
+                node_attr=node_attr,
+                edge_attr=edge_attr,
+                node_mask=node_mask,
+                edge_mask=edge_mask,
+            )
+
+        h = self.node_embedding_out(h)
+        h = h * node_mask
+
+        edge_feat = self.edge_embedding_out(edge_feat)
+        edge_feat = edge_feat * edge_mask
+
+        return h, edge_feat
+
 def coord2diff(x, edge_index, norm_constant=1):
     row, col = edge_index
     coord_diff = x[row] - x[col]
@@ -411,11 +496,10 @@ def unsorted_segment_sum(data, segment_ids, num_segments, normalization_factor=1
     
     return result
 
-class Dynamics(nn.Module):
+class Dynamics3D(nn.Module):
     def __init__(self, **kwargs):
         super().__init__()
 
-        self.condition_time = kwargs['condition_time']
         self.centering = kwargs['centering']
         self.egnn = EGNN(**kwargs)
 
@@ -431,15 +515,15 @@ class Dynamics(nn.Module):
         xh = xh.view(bs*n_nodes, -1).clone() * node_mask  # (B*N, D)
         x = xh[:, :3].clone()  # (B*N, 3)
         h = xh[:, 3:].clone()  # (B*N, nf)
-        if self.condition_time:
-            if np.prod(t.size()) == 1:
-                # t is the same for all elements in batch.
-                h_time = torch.empty_like(h[:, 0:1]).fill_(t.item())
-            else:
-                # t is different over the batch dimension.
-                h_time = t.view(bs, 1).repeat(1, n_nodes)
-                h_time = h_time.view(bs * n_nodes, 1)
-            h = torch.cat([h, h_time], dim=1)  # (B*N, nf+1)
+
+        if np.prod(t.size()) == 1:
+            # t is the same for all elements in batch.
+            h_time = torch.empty_like(h[:, 0:1]).fill_(t.item())
+        else:
+            # t is different over the batch dimension.
+            h_time = t.view(bs, 1).repeat(1, n_nodes)
+            h_time = h_time.view(bs * n_nodes, 1)
+        h = torch.cat([h, h_time], dim=1)  # (B*N, nf+1)
 
         # add offsets to edge index ofbatch 2, 3, ...
         edge_index = edge_index.reshape(bs, -1, 2)  # Ensure shape is (batch_size, n_edges, 2)
@@ -470,13 +554,12 @@ class Dynamics(nn.Module):
         )
         vel = x_final * node_mask
 
-        # Slice off last dimension which represented time.
-        if self.condition_time:
-            h_final = h_final[:, :-1]
-
         vel = vel.view(bs, n_nodes, -1)  # (B, N, 3)
         h_final = h_final.view(bs, n_nodes, -1)  # (B, N, D)
         node_mask = node_mask.view(bs, n_nodes, 1)  # (B, N, 1)
+        
+        # Reshape edge_feat_final to (B, N_EDGES, edge_nf)
+        edge_feat_final = edge_feat_final.view(bs, n_edges, -1)
 
         if torch.any(torch.isnan(vel)) or torch.any(torch.isnan(h_final)):
             raise utils.FoundNaNException(vel, h_final)
@@ -485,3 +568,90 @@ class Dynamics(nn.Module):
             vel = utils.remove_mean_with_mask(vel, node_mask)
 
         return torch.cat([vel, h_final], dim=2), edge_feat_final
+
+class FeatureEmbedding(nn.Module):
+    """Network for embedding discrete features to continuous space and projecting back"""
+    def __init__(self, input_dim, hidden_dim, output_dim=None):
+        super().__init__()
+        if output_dim is None:
+            output_dim = input_dim
+            
+        # Embedding network
+        self.embedding = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim)
+        )
+        
+        # Projection network
+        self.projection = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, output_dim)
+        )
+    
+    def forward(self, x):
+        """Embed discrete features to continuous space"""
+        return self.embedding(x)
+    
+    def project(self, x):
+        """Project continuous features back to discrete space"""
+        return self.projection(x)
+    
+class Dynamics2D(nn.Module):
+    def __init__(self, **kwargs):
+        super().__init__()
+
+        self.gnn = GNN(**kwargs)
+
+    def forward(self, t, h, edge_index, edge_feat, edge_attr=None, node_attr=None, node_mask=None, node_sample_mask=None, edge_mask=None, edge_sample_mask=None):
+        bs, n_nodes = h.shape[0], h.shape[1]
+
+        if node_attr is not None:
+            node_attr = node_attr.view(bs*n_nodes, -1)
+        node_mask = node_mask.view(-1, 1)
+        node_sample_mask = node_sample_mask.view(-1, 1)
+
+        # Flatten node features
+        h = h.view(bs*n_nodes, -1).clone() * node_mask
+
+        # Time feature
+        if np.prod(t.size()) == 1:
+            h_time = torch.empty_like(h[:, 0:1]).fill_(t.item())
+        else:
+            h_time = t.view(bs, 1).repeat(1, n_nodes)
+            h_time = h_time.view(bs * n_nodes, 1)
+        h = torch.cat([h, h_time], dim=1)
+
+        # Batch edge_index offsets
+        edge_index = edge_index.reshape(bs, -1, 2)
+        _, n_edges, _ = edge_index.shape
+        node_offsets = torch.arange(0, bs * n_nodes, n_nodes, device=edge_index.device, dtype=torch.long)
+        edge_index = edge_index + node_offsets.view(-1, 1, 1)
+        edge_index = edge_index.reshape(-1, 2).t()
+
+        edge_feat = edge_feat.view(bs*n_edges, -1)
+        edge_mask = edge_mask.view(bs*n_edges, 1)
+        edge_sample_mask = edge_sample_mask.view(bs*n_edges, 1)
+        if edge_attr is not None:
+            edge_attr = edge_attr.view(bs*n_edges, -1)
+
+        # Forward GNN (no x)
+        h_final, edge_feat_final = self.gnn(
+            h, edge_index, edge_feat,
+            node_mask=node_mask,
+            edge_mask=edge_mask,
+            edge_attr=edge_attr,
+            node_attr=node_attr,
+            node_sample_mask=node_sample_mask,
+            edge_sample_mask=edge_sample_mask,
+        )
+
+        h_final = h_final.view(bs, n_nodes, -1)
+        edge_feat_final = edge_feat_final.view(bs, n_edges, -1)
+
+        return h_final, edge_feat_final

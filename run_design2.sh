@@ -1,0 +1,1 @@
+python medusa_flow.py 2req_pocket.pdb design2_output.sdf --size 16 --mode design2 --n_samples 1

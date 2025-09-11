@@ -8,11 +8,8 @@ wandb_entity: null
 enable_progress_bar: True
 
 # Dataset settings
-dataset_type: docking
+dataset: docking
 table_name: moad_dataset
-
-# Model settings
-model: egnn_dynamics
 
 # Training parameters
 lr: 2.0e-4
@@ -22,12 +19,12 @@ test_epochs: 20
 n_stability_samples: 1
 
 # Flow matching parameters
-flow_matching_steps: 500
+flow_matching_steps: 100
 flow_matching_sigma: 0.01
-time_sampling_power: 0.0
+time_sampling_power: 2
 
 # EGNN parameters
-n_layers: 8
+n_layers: 12
 nf: 64
 activation: silu
 attention: False
@@ -40,3 +37,5 @@ normalization: batch_norm
 data_augmentation: True
 center_of_mass: fragments
 normalize_factors: [1, 4, 10]
+
+centering: False

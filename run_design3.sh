@@ -1,0 +1,1 @@
+python medusa_flow.py 2req_pocket.pdb design3_output.sdf --size 20 --mode design3 --n_samples 1 --steps 500 --trajectory design3_trajectory.pdb

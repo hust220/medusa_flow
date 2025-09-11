@@ -11,7 +11,8 @@ from pytorch_lightning import Trainer, callbacks, loggers
 from src.const import N_ATOM_TYPES, N_RESIDUE_TYPES
 from src.lightning import MedusaFlowModel
 from src.utils import disable_rdkit_logging, set_deterministic, Logger, parse_args_with_config
-from src.datasets import DockingDataset, DesignDataset
+from src.datasets import DockingDataset, Design3Dataset, Design2Dataset
+from src.flow_matching import FlowMatching3D, FlowMatching2D
 
 def find_last_checkpoint(checkpoints_dir):
     epoch2fname = [
@@ -77,16 +78,31 @@ def main(args):
     wandb_logger = init_wandb(args, 'medusa_flow', experiment)
 
     datasets_dict = {
-        'docking': DockingDataset,
-        'design': DesignDataset,
+        'docking': (DockingDataset, FlowMatching3D),
+        'design3': (Design3Dataset, FlowMatching3D),
+        'design2': (Design2Dataset, FlowMatching2D),
     }
 
     # Convert Namespace to dict for **args unpacking
     args_dict = vars(args)
+    # Remove non-serializable objects before passing to MedusaFlowModel
+    if 'config' in args_dict:
+        del args_dict['config']
+    
     args_dict['device'] = torch_device
-    args_dict['dataset'] = datasets_dict[args.dataset_type]
-    args_dict['dataset_type'] = getattr(args, 'dataset_type', 'docking')
+    args_dict['torch_device'] = torch_device
+    dataset_class, model_class = datasets_dict[args.dataset]
+    args_dict['dataset_class'] = dataset_class
+    args_dict['model_class'] = model_class
     args_dict['table_name'] = getattr(args, 'table_name', 'moad_dataset')
+
+    args_dict['hidden_nf'] = args_dict['nf']
+    args_dict['in_node_nf'] = dataset_class.node_nf
+    args_dict['out_node_nf'] = dataset_class.node_nf
+    args_dict['in_edge_nf'] = dataset_class.edge_nf
+    args_dict['out_edge_nf'] = dataset_class.edge_nf
+    args_dict['node_attr_nf'] = dataset_class.node_attr_nf
+    args_dict['edge_attr_nf'] = dataset_class.edge_attr_nf
     
     medusa_flow_model = MedusaFlowModel(**args_dict)
 
@@ -98,11 +114,14 @@ def main(args):
         every_n_epochs=1,
         save_last=True,
     )
+    # Convert device to accelerator format
+    accelerator = 'cuda' if 'cuda' in args.device else 'cpu'
+    
     trainer = Trainer(
         max_epochs=args.n_epochs,
         logger=wandb_logger,
         callbacks=checkpoint_callback,
-        accelerator=args.device,
+        accelerator=accelerator,
         devices=1,
         num_sanity_val_steps=0,
         enable_progress_bar=args.enable_progress_bar,
@@ -143,7 +162,7 @@ if __name__ == '__main__':
     
     # EGNN parameters
     p.add_argument('--n_layers', type=int, default=6,   help='number of layers')
-    p.add_argument('--nf', type=int, default=128,  help='number of layers')
+    p.add_argument('--nf', type=int, default=64,  help='hidden features')
     p.add_argument('--activation', type=str, default='silu', help='activation function')
     p.add_argument('--attention', type=eval, default=True, help='use attention in the EGNN')
     p.add_argument('--norm_constant', type=float, default=1,help='diff/(|diff| + norm_constant)')
@@ -158,7 +177,7 @@ if __name__ == '__main__':
     p.add_argument('--normalize_factors', type=eval, default=[1, 4, 1], help='normalize factors for [x, categorical, integer]')
     
     # Dataset parameters
-    p.add_argument('--dataset_type', type=str, default='docking', help='docking | design')
+    p.add_argument('--dataset', type=str, default='docking', help='docking | design3 | design2')
     p.add_argument('--table_name', type=str, default='moad_dataset', help='database table name')
     
     # Logging parameters
@@ -167,6 +186,8 @@ if __name__ == '__main__':
     p.add_argument('--enable_progress_bar', action='store_true', help='Enable progress bar')
     p.add_argument('--resume', type=str, default=None, help='Resume from checkpoint')
     p.add_argument('--seed', type=int, default=42, help='Random seed')
+    p.add_argument('--centering', type=eval, default=False, help='Center the data')
+    p.add_argument('--bidirectional', type=eval, default=False, help='Bidirectional EGNN')
 
     disable_rdkit_logging()
 

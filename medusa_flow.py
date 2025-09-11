@@ -9,7 +9,7 @@ from rdkit import Chem
 from src import const
 from src.datasets import (
     collate, get_dataloader, parse_pocket_from_pdb, parse_molecule_from_rdkit, 
-    merge_pocket_ligand_graphs_design, merge_pocket_ligand_graphs_docking
+    merge_pocket_ligand_graphs_design3, merge_pocket_ligand_graphs_docking, merge_pocket_ligand_graphs_design2
 )
 from src.lightning import MedusaFlowModel
 from src.utils import FoundNaNException, set_deterministic
@@ -26,7 +26,7 @@ parser.add_argument(
 )
 parser.add_argument(
     'ligand', action='store', type=str, nargs='?', default=None,
-    help='Path to ligand file (required for docking mode)'
+    help='Path to ligand file (required for docking mode, optional for design3/design2)'
 )
 parser.add_argument(
     'output', action='store', type=str,
@@ -53,9 +53,13 @@ parser.add_argument(
     help='trajectory directory'
 )
 parser.add_argument(
-    '--mode', action='store', type=str, required=False, default='design',
-    choices=['design', 'docking'],
-    help='Mode: design (generate new molecules) or docking (update existing ligand positions)'
+    '--mode', action='store', type=str, required=False, default='docking',
+    choices=['design3', 'docking', 'design2'],
+    help='Mode: design3 (generate new molecules) or docking (update existing ligand positions) or design2 (generate new molecules)'
+)
+parser.add_argument(
+    '--steps', action='store', type=int, required=False, default=None,
+    help='Override sampling steps (frames); if None, use model default'
 )
 
 def save_xyz_file(path, one_hot, positions, node_mask, names, metadata=None, append=False):
@@ -155,214 +159,15 @@ def get_sssr_rings(mol):
     sssr_rings = Chem.GetSymmSSSR(mol)  # Get SSSR rings
     return [list(ring) for ring in sssr_rings]
 
-def prepare_single_dataset(pocket_path, device, mode='design', ligand_path=None, mol_size=None):
-    """Prepare dataset for single pocket/ligand pair"""
-    
-    # Read pocket
-    if pocket_path is not None:
-        pocket_extension = pocket_path.split('.')[-1]
-        if pocket_extension != 'pdb':
-            print('Please upload the pocket file in .pdb format')
-            return
-        try:
-            print('Reading pocket:', pocket_path)
-            with open(pocket_path, 'r') as f:
-                pdb_content = f.read()
-        except Exception as e:
-            print(f'Could not read the file with pocket: {e}')
-            return
-        
-        # Parse pocket
-        pocket_coords, pocket_one_hot, pocket_edge_index, pocket_edge_attr = parse_pocket_from_pdb(pdb_content)
-        pocket_pos = np.array(pocket_coords, dtype=np.float32)
-    
-    if mode == 'design':
-        # For design mode, we need to create ligand template with specified size
-        if mol_size is None:
-            print('mol_size is required for design mode')
-            return
-        
-        mol_size = int(mol_size)
-        print(f'Creating ligand template with {mol_size} atoms for design mode')
-        
-        # Create ligand template with specified size
-        # Use random positions and default atom types (carbon)
-        ligand_pos = np.random.randn(mol_size, 3).astype(np.float32) * 2.0  # Random positions around origin
-        ligand_one_hot = np.zeros((mol_size, const.N_ATOM_TYPES), dtype=np.float32)
-        ligand_one_hot[:, const.ATOM2IDX['C']] = 1.0  # Default to carbon atoms
-        
-        # Create ligand edge information (fully connected for design mode)
-        ligand_edge_index = []
-        ligand_edge_attr = []
-        for i in range(mol_size):
-            for j in range(mol_size):
-                if i != j:  # exclude self-loops
-                    ligand_edge_index.append([i, j])
-                    # Calculate distance
-                    distance = np.linalg.norm(ligand_pos[i] - ligand_pos[j])
-                    # Default to single bond for all edges
-                    bond_features = np.zeros(const.N_BOND_TYPES)
-                    bond_features[const.BOND2IDX[Chem.rdchem.BondType.SINGLE]] = 1.0
-                    ligand_edge_attr.append(np.concatenate([[distance], bond_features]))
-        
-        ligand_edge_index = np.array(ligand_edge_index).T if ligand_edge_index else np.zeros((2, 0), dtype=np.int64)
-        ligand_edge_attr = np.array(ligand_edge_attr) if ligand_edge_attr else np.zeros((0, 1 + const.N_BOND_TYPES), dtype=np.float32)
-        
-        # Merge graphs for design mode
-        merged_data = merge_pocket_ligand_graphs_design(
-            pocket_pos=pocket_pos,
-            pocket_one_hot=pocket_one_hot,
-            pocket_edge_index=pocket_edge_index,
-            pocket_edge_attr=pocket_edge_attr,
-            ligand_pos=ligand_pos,
-            ligand_one_hot=ligand_one_hot,
-            ligand_edge_index=ligand_edge_index,
-            ligand_edge_attr=ligand_edge_attr,
-            device=device,
-            coords_only=True  # Default to True: fix ligand atoms to carbon only
-        )
-        
-    else:  # docking mode
-        # Read ligand
-        if ligand_path is None:
-            print('Ligand path is required for docking mode')
-            return
-        
-        try:
-            print('Reading ligand:', ligand_path)
-            mol = read_molecule(ligand_path)
-            if mol is None:
-                print(f'Could not read ligand file: {ligand_path}')
-                return
-        except Exception as e:
-            print(f'Could not read the ligand file: {e}')
-            return
-        
-        # Parse ligand
-        ligand_pos, ligand_one_hot, ligand_edge_index, ligand_edge_attr = parse_molecule_from_rdkit(mol)
-        
-        # Merge graphs for docking mode
-        merged_data = merge_pocket_ligand_graphs_docking(
-            pocket_pos=pocket_pos,
-            pocket_one_hot=pocket_one_hot,
-            pocket_edge_index=pocket_edge_index,
-            pocket_edge_attr=pocket_edge_attr,
-            ligand_pos=ligand_pos,
-            ligand_one_hot=ligand_one_hot,
-            ligand_edge_index=ligand_edge_index,
-            ligand_edge_attr=ligand_edge_attr,
-            device=device
-        )
-    
-    # Add name
-    merged_data['name'] = '0'
-    
-    dataset = [merged_data]
-    
-    # Create a simple dataset class for single pocket data
-    class SimpleDataset:
-        def __init__(self, data, device):
-            self.data = data
-            self.device = device
-        
-        def __len__(self):
-            return len(self.data)
-        
-        def __getitem__(self, idx):
-            return self.data[idx]
-    
-    return SimpleDataset(dataset, device)
+def get_mode_class(mode):
+    """Get the appropriate mode class based on mode string"""
+    mode_classes = {
+        'design3': Design3Mode,
+        'docking': DockingMode,
+        'design2': Design2Mode
+    }
+    return mode_classes.get(mode)
 
-def design_ligands(dataset, model, output_file, n_samples, mol_size, random_seed, trajectory, device, mode='design', ligand_path=None):
-
-    if random_seed is not None:
-        set_deterministic(random_seed)
-
-    if mode == 'design':
-        print(f'Will generate compounds with {mol_size} atoms')
-        mol_size = int(mol_size)
-        
-        def sample_fn(_data):
-            return torch.ones(_data['positions'].shape[0], device=device, dtype=const.TORCH_INT) * mol_size
-    else:  # docking mode
-        print(f'Will update ligand positions for docking')
-        if ligand_path is None:
-            raise ValueError("Ligand path is required for docking mode")
-        
-        original_ligand = read_molecule(ligand_path)
-        if original_ligand is None:
-            raise ValueError(f"Could not read ligand file: {ligand_path}")
-        
-        def sample_fn(_data):
-            # For docking, we use the number of atoms in the original ligand
-            return torch.ones(_data['positions'].shape[0], device=device, dtype=const.TORCH_INT) * original_ligand.GetNumAtoms()
-
-    medusa_flow_model = MedusaFlowModel.load_from_checkpoint(model, map_location=device).eval().to(device)
-
-    dataloader = get_dataloader(
-        dataset, batch_size=1, collate_fn=collate
-    )
-
-    # Sampling
-    print('Sampling...')
-    bar = tqdm(total=n_samples*len(dataset), desc='Sampling', unit='molecule')
-
-    for data in dataloader:
-        start_time = time.time()
-        name = data['name'][0]
-        imol = 0
-
-        while imol < n_samples:
-            bar.set_postfix({
-                'Generated': imol
-            })
-
-            try:
-                pred, chain = medusa_flow_model.sample_chain(data, sample_fn=sample_fn, keep_frames=50)
-            except FoundNaNException:
-                continue
-            
-            node_mask = data['node_mask']
-            node_mask[torch.where(data['protein_mask'])] = 0
-
-            if mode == 'design':
-                # h = F.one_hot(torch.argmax(h, dim=2), const.N_ATOM_TYPES).float() * ligand_node_mask
-                # mol = build_molecules(h, x, ligand_node_mask)[0]
-                for i in range(len(pred)):
-                    pocket_length = int(data['protein_mask'][i].sum())
-                    ligand_length = int(node_mask[i].sum())
-                    print('pocket_length, ligand_length:', pocket_length, ligand_length)
-                    xi = pred[i, pocket_length:pocket_length+ligand_length, :N_DIMS]
-                    hi = pred[i, pocket_length:pocket_length+ligand_length, N_DIMS+const.N_RESIDUE_TYPES:]
-                    mol = build_molecules_design(hi, xi)
-            else:  # docking mode
-                for i in range(len(pred)):
-                    pocket_length = int(data['protein_mask'][i].sum())
-                    ligand_length = int(node_mask[i].sum())
-                    xi = pred[i, pocket_length:pocket_length+ligand_length, :N_DIMS]
-                    hi = pred[i, pocket_length:pocket_length+ligand_length, N_DIMS+const.N_RESIDUE_TYPES:]
-                    mol = build_molecules_docking(hi, xi, original_ligand)
-
-            if trajectory is not None:
-                record_trajectories(trajectory, imol, chain, node_mask, ignore_node_type=mode=='docking')
-
-            # Save molecule directly to SDF file
-            if mol is not None:
-                if imol == 0:
-                    # First molecule - create new file
-                    Chem.MolToMolFile(mol, output_file)
-                else:
-                    # Append to existing file
-                    with Chem.SDWriter(output_file, append=True) as writer:
-                        writer.write(mol)
-
-            imol += 1
-            bar.update(1)
-
-        tqdm.write(f'Finished sampling for {name}')
-        tqdm.write(f'Generated molecules: {imol}')
-        tqdm.write(f'Output file: {output_file}')
-        tqdm.write(f'Duration: {time.time() - start_time}')
 
 
 def create_conformer(coords):
@@ -383,7 +188,8 @@ def build_molecules_design(hi, xi, margins=const.MARGINS_EDM):
     
     # Add atoms
     for atom_type in atom_types:
-        atom_name = idx2atom[atom_type.item()]
+        atom_idx = int(atom_type.item())
+        atom_name = idx2atom.get(atom_idx, 'X')
         mol.AddAtom(Chem.Atom('C' if atom_name == 'X' else atom_name))
     
     # Calculate distances and add bonds
@@ -396,6 +202,58 @@ def build_molecules_design(hi, xi, margins=const.MARGINS_EDM):
                 mol.AddBond(i, j, const.BOND_DICT[order])
     
     mol.AddConformer(create_conformer(positions.numpy().astype(np.float64)))
+    return mol
+
+def build_molecules_design2(hi, edge_index, edge_mask, pred_edge, pocket_length, ligand_length):
+    atom_types = torch.argmax(hi, dim=1).detach().cpu()
+
+    edge_mask_flat = edge_mask.squeeze(-1).bool() if edge_mask is not None and edge_mask.dim() == 2 \
+        else (edge_mask.bool() if edge_mask is not None else torch.ones(edge_index.shape[0], dtype=torch.bool, device=edge_index.device))
+
+    valid_edge_index = edge_index[edge_mask_flat]
+    
+    # Convert dense pred_edge (n, n, edge_nf) to sparse format (n_edges, edge_nf)
+    if pred_edge.dim() == 3:  # dense format (n, n, edge_nf)
+        n_edges = edge_index.shape[0]
+        pred_edge_sparse = torch.zeros(n_edges, pred_edge.shape[-1], device=pred_edge.device)
+        for e in range(n_edges):
+            u, v = edge_index[e, 0], edge_index[e, 1]
+            pred_edge_sparse[e] = pred_edge[u, v]
+        valid_pred_edge = pred_edge_sparse[edge_mask_flat]
+    else:  # already sparse format
+        valid_pred_edge = pred_edge[edge_mask_flat]
+
+    lig_mask = (valid_edge_index[:, 0] >= pocket_length) & (valid_edge_index[:, 1] >= pocket_length)
+    lig_edges = (valid_edge_index[lig_mask] - pocket_length).detach().cpu().numpy()
+    lig_logits = valid_pred_edge[lig_mask].detach().cpu()
+
+    bond_logits_by_pair = {}
+    for e_idx, (u, v) in enumerate(lig_edges):
+        a, b = (int(u), int(v)) if int(u) < int(v) else (int(v), int(u))
+        bond_logits_by_pair[(a, b)] = lig_logits[e_idx]
+
+    mol = Chem.RWMol()
+    idx2atom = const.IDX2ATOM
+    for atom_type in atom_types:
+        atom_idx = int(atom_type.item())
+        atom_name = idx2atom.get(atom_idx, 'X')
+        mol.AddAtom(Chem.Atom('C' if atom_name == 'X' else atom_name))
+
+    for j in range(ligand_length):
+        for k in range(j + 1, ligand_length):
+            logits = bond_logits_by_pair.get((j, k))
+            if logits is None:
+                continue
+            pred_idx = int(torch.argmax(logits).item())
+            if pred_idx >= const.N_BOND_TYPES:
+                continue
+            bond_type = const.IDX2BOND[pred_idx]
+            if bond_type != 'UNKNOWN' and bond_type != 0:
+                try:
+                    mol.AddBond(j, k, bond_type)
+                except:
+                    pass
+
     return mol
 
 def get_bond_order(atom1, atom2, distance, check_exists=True, margins=const.MARGINS_EDM):
@@ -440,6 +298,408 @@ def build_molecules_docking(hi, xi, original_ligand):
     
     return mol
 
+
+def read_pocket(pocket_path):
+    """Common pocket reading functionality"""
+    if pocket_path is not None:
+        pocket_extension = pocket_path.split('.')[-1]
+        if pocket_extension != 'pdb':
+            print('Please upload the pocket file in .pdb format')
+            return None
+        try:
+            print('Reading pocket:', pocket_path)
+            with open(pocket_path, 'r') as f:
+                pdb_content = f.read()
+        except Exception as e:
+            print(f'Could not read the file with pocket: {e}')
+            return None
+        
+        pocket_coords, pocket_one_hot, pocket_edge_index, pocket_edge_attr = parse_pocket_from_pdb(pdb_content)
+        pocket_pos = np.array(pocket_coords, dtype=np.float32)
+        return pocket_pos, pocket_one_hot, pocket_edge_index, pocket_edge_attr
+    return None
+
+def read_ligand(ligand_path):
+    """Common ligand reading functionality"""
+    try:
+        print('Reading ligand:', ligand_path)
+        mol = read_molecule(ligand_path)
+        if mol is None:
+            print(f'Could not read ligand file: {ligand_path}')
+            return None
+    except Exception as e:
+        print(f'Could not read the ligand file: {e}')
+        return None
+    
+    ligand_pos, ligand_one_hot, ligand_edge_index, ligand_edge_attr = parse_molecule_from_rdkit(mol)
+    return ligand_pos, ligand_one_hot, ligand_edge_index, ligand_edge_attr, mol
+
+def create_simple_dataset(merged_data, device):
+    """Create a simple dataset from merged data"""
+    class SimpleDataset:
+        def __init__(self, data, device):
+            self.data = data
+            self.device = device
+        
+        def __len__(self):
+            return len(self.data)
+        
+        def __getitem__(self, idx):
+            return self.data[idx]
+    
+    merged_data['name'] = '0'
+    dataset = [merged_data]
+    return SimpleDataset(dataset, device)
+
+
+class Design3Mode:
+    """Design3 mode: generate new molecules with specified size"""
+    
+    def __init__(self, device, args):
+        self.device = device
+        self.args = args
+        
+        # Initialize random seed
+        if self.args.random_seed is not None:
+            set_deterministic(self.args.random_seed)
+
+        print(f'Will generate compounds with {self.args.size} atoms')
+        
+        # Setup for design3 mode
+        self.args.size = int(self.args.size)
+        
+        # Load model (expensive operation, do once)
+        self.medusa_flow_model = MedusaFlowModel.load_from_checkpoint(self.args.model, map_location=self.device).eval().to(self.device)
+
+        # Prepare dataset (expensive operation, do once)
+        self.dataset = self.prepare_dataset(self.args.pocket, self.args.size)
+        if self.dataset is None:
+            raise ValueError("Failed to prepare dataset")
+
+        # Create dataloader (can be reused)
+        self.dataloader = get_dataloader(self.dataset, batch_size=1, collate_fn=collate)
+    
+    def run(self):
+        """Run design3 mode: generate new molecules with specified size"""
+        # Sampling
+        print('Sampling...')
+        bar = tqdm(total=self.args.n_samples*len(self.dataset), desc='Sampling', unit='molecule')
+
+        for data in self.dataloader:
+            start_time = time.time()
+            name = data['name'][0]
+            imol = 0
+
+            while imol < self.args.n_samples:
+                bar.set_postfix({'Generated': imol})
+
+                try:
+                    pred, chain = self.medusa_flow_model.sample_chain(data, keep_frames=50, steps=self.args.steps)
+                except FoundNaNException:
+                    continue
+
+                node_mask = data['node_mask']
+                node_sample_mask = data['node_sample_mask']
+
+                for i in range(len(pred)):
+                    node_length = int(node_mask[i].sum())
+                    ligand_length = int(node_sample_mask[i].sum())
+                    pocket_length = node_length - ligand_length
+                    print('pocket_length, ligand_length:', pocket_length, ligand_length)
+                    xi = pred[i, pocket_length:node_length, :N_DIMS]
+                    hi = pred[i, pocket_length:node_length, N_DIMS+const.N_RESIDUE_TYPES:]
+                    
+                    # Build molecule using design3 method
+                    mol = build_molecules_design(hi, xi)
+
+                if self.args.trajectory is not None:
+                    record_trajectories(self.args.trajectory, imol, chain, node_sample_mask, ignore_node_type=False)
+
+                # Save molecule directly to SDF file
+                if mol is not None:
+                    if imol == 0:
+                        Chem.MolToMolFile(mol, self.args.output)
+                    else:
+                        with Chem.SDWriter(self.args.output, append=True) as writer:
+                            writer.write(mol)
+
+                imol += 1
+                bar.update(1)
+
+            tqdm.write(f'Finished sampling for {name}')
+            tqdm.write(f'Generated molecules: {imol}')
+            tqdm.write(f'Output file: {self.args.output}')
+            tqdm.write(f'Duration: {time.time() - start_time}')
+    
+    def prepare_dataset(self, pocket_path, mol_size):
+        pocket_data = read_pocket(pocket_path)
+        if pocket_data is None:
+            return None
+        
+        pocket_pos, pocket_one_hot, pocket_edge_index, pocket_edge_attr = pocket_data
+        
+        self.args.size = int(self.args.size)
+        print(f'Creating ligand template with {self.args.size} atoms for design3 mode')
+        
+        # Create ligand template with specified size
+        ligand_pos = np.random.randn(self.args.size, 3).astype(np.float32) * 2.0
+        ligand_one_hot = np.zeros((self.args.size, const.N_ATOM_TYPES), dtype=np.float32)
+        ligand_one_hot[:, const.ATOM2IDX['C']] = 1.0
+        
+        # Create ligand edge information
+        ligand_edge_index = []
+        ligand_edge_attr = []
+        for i in range(self.args.size):
+            for j in range(self.args.size):
+                if i != j:
+                    ligand_edge_index.append([i, j])
+                    bond_features = np.zeros(const.N_BOND_TYPES)
+                    bond_features[const.BOND2IDX[Chem.rdchem.BondType.SINGLE]] = 1.0
+                    ligand_edge_attr.append(bond_features)
+        
+        ligand_edge_index = np.array(ligand_edge_index).T if ligand_edge_index else np.zeros((2, 0), dtype=np.int64)
+        ligand_edge_attr = np.array(ligand_edge_attr) if ligand_edge_attr else np.zeros((0, 1 + const.N_BOND_TYPES), dtype=np.float32)
+        
+        merged_data = merge_pocket_ligand_graphs_design3(
+            pocket_pos=pocket_pos,
+            pocket_one_hot=pocket_one_hot,
+            pocket_edge_index=pocket_edge_index,
+            pocket_edge_attr=pocket_edge_attr,
+            ligand_pos=ligand_pos,
+            ligand_one_hot=ligand_one_hot,
+            ligand_edge_index=ligand_edge_index,
+            ligand_edge_attr=ligand_edge_attr,
+            device=self.device
+        )
+        
+        return create_simple_dataset(merged_data, self.device)
+
+
+class DockingMode:
+    """Docking mode: update existing ligand positions"""
+    
+    def __init__(self, device, args):
+        self.device = device
+        self.args = args
+        
+        # Initialize random seed
+        if self.args.random_seed is not None:
+            set_deterministic(self.args.random_seed)
+
+        print('Will update ligand positions for docking')
+        
+        # Setup for docking mode - read original ligand (expensive operation, do once)
+        if self.args.ligand is None:
+            raise ValueError("Ligand path is required for docking mode")
+        self.original_ligand = read_molecule(self.args.ligand)
+        if self.original_ligand is None:
+            raise ValueError(f"Could not read ligand file: {self.args.ligand}")
+        
+        # Load model (expensive operation, do once)
+        self.medusa_flow_model = MedusaFlowModel.load_from_checkpoint(self.args.model, map_location=self.device).eval().to(self.device)
+
+        # Prepare dataset (expensive operation, do once)
+        self.dataset = self.prepare_dataset(self.args.pocket, self.args.ligand)
+        if self.dataset is None:
+            raise ValueError("Failed to prepare dataset")
+
+        # Create dataloader (can be reused)
+        self.dataloader = get_dataloader(self.dataset, batch_size=1, collate_fn=collate)
+    
+    def run(self):
+        """Run docking mode: update existing ligand positions"""
+        # Sampling
+        print('Sampling...')
+        bar = tqdm(total=self.args.n_samples*len(self.dataset), desc='Sampling', unit='molecule')
+
+        for data in self.dataloader:
+            start_time = time.time()
+            name = data['name'][0]
+            imol = 0
+
+            while imol < self.args.n_samples:
+                bar.set_postfix({'Generated': imol})
+
+                try:
+                    pred, chain = self.medusa_flow_model.sample_chain(data, keep_frames=50, steps=self.args.steps)
+                except FoundNaNException:
+                    continue
+
+                node_mask = data['node_mask']
+                node_sample_mask = data['node_sample_mask']
+
+                for i in range(len(pred)):
+                    node_length = int(node_mask[i].sum())
+                    ligand_length = int(node_sample_mask[i].sum())
+                    pocket_length = node_length - ligand_length
+                    print('pocket_length, ligand_length:', pocket_length, ligand_length)
+                    xi = pred[i, pocket_length:node_length, :N_DIMS]
+                    hi = pred[i, pocket_length:node_length, N_DIMS+const.N_RESIDUE_TYPES:]
+                    
+                    # Build molecule using docking method
+                    mol = build_molecules_docking(hi, xi, self.original_ligand)
+
+                if self.args.trajectory is not None:
+                    record_trajectories(self.args.trajectory, imol, chain, node_sample_mask, ignore_node_type=True)
+
+                # Save molecule directly to SDF file
+                if mol is not None:
+                    if imol == 0:
+                        Chem.MolToMolFile(mol, self.args.output)
+                    else:
+                        with Chem.SDWriter(self.args.output, append=True) as writer:
+                            writer.write(mol)
+
+                imol += 1
+                bar.update(1)
+
+            tqdm.write(f'Finished sampling for {name}')
+            tqdm.write(f'Generated molecules: {imol}')
+            tqdm.write(f'Output file: {self.args.output}')
+            tqdm.write(f'Duration: {time.time() - start_time}')
+    
+    def prepare_dataset(self, pocket_path, ligand_path=None, mol_size=None):
+        pocket_data = read_pocket(pocket_path)
+        if pocket_data is None:
+            return None
+        
+        pocket_pos, pocket_one_hot, pocket_edge_index, pocket_edge_attr = pocket_data
+        
+        ligand_data = read_ligand(self.args.ligand)
+        if ligand_data is None:
+            return None
+        
+        ligand_pos, ligand_one_hot, ligand_edge_index, ligand_edge_attr, original_ligand = ligand_data
+        
+        merged_data = merge_pocket_ligand_graphs_docking(
+            pocket_pos=pocket_pos,
+            pocket_one_hot=pocket_one_hot,
+            pocket_edge_index=pocket_edge_index,
+            pocket_edge_attr=pocket_edge_attr,
+            ligand_pos=ligand_pos,
+            ligand_one_hot=ligand_one_hot,
+            ligand_edge_index=ligand_edge_index,
+            ligand_edge_attr=ligand_edge_attr,
+            device=self.device
+        )
+        
+        return create_simple_dataset(merged_data, self.device)
+
+
+class Design2Mode:
+    """Design2 mode: generate new molecules based on existing ligand"""
+    
+    def __init__(self, device, args):
+        self.device = device
+        self.args = args
+        
+        # Initialize random seed
+        if self.args.random_seed is not None:
+            set_deterministic(self.args.random_seed)
+
+        print(f'Will generate compounds with {self.args.size} atoms')
+        
+        # Setup for design2 mode
+        self.args.size = int(self.args.size)
+        
+        # Load model (expensive operation, do once)
+        self.medusa_flow_model = MedusaFlowModel.load_from_checkpoint(self.args.model, map_location=self.device).eval().to(self.device)
+
+        # Prepare dataset (expensive operation, do once)
+        self.dataset = self.prepare_dataset(self.args.pocket, self.args.size)
+        if self.dataset is None:
+            raise ValueError("Failed to prepare dataset")
+
+        # Create dataloader (can be reused)
+        self.dataloader = get_dataloader(self.dataset, batch_size=1, collate_fn=collate)
+    
+    def run(self):
+        # Sampling
+        print('Sampling...')
+        bar = tqdm(total=self.args.n_samples*len(self.dataset), desc='Sampling', unit='molecule')
+
+        for data in self.dataloader:
+            start_time = time.time()
+            name = data['name'][0]
+            imol = 0
+
+            while imol < self.args.n_samples:
+                bar.set_postfix({'Generated': imol})
+
+                try:
+                    pred, chain, pred_edge, chain_edge = self.medusa_flow_model.sample_chain(
+                        data, keep_frames=50, steps=self.args.steps
+                    )
+                except FoundNaNException:
+                    continue
+
+                node_mask = data['node_mask']
+                node_sample_mask = data['node_sample_mask']
+
+                for i in range(len(pred)):
+                    node_length = int(node_mask[i].sum())
+                    ligand_length = int(node_sample_mask[i].sum())
+                    pocket_length = node_length - ligand_length
+                    print('pocket_length, ligand_length:', pocket_length, ligand_length)
+                    # Use only ligand atom channels in the last dimension
+                    hi = pred[i, pocket_length:node_length, -const.N_ATOM_TYPES:]
+                    
+                    # Build molecule using design2 method with edge information
+                    mol = build_molecules_design2(
+                        hi,
+                        data['edge_index'][i],
+                        data['edge_mask'][i] if 'edge_mask' in data else None,
+                        pred_edge[i],
+                        pocket_length,
+                        ligand_length
+                    )
+
+                # Design2Mode doesn't record trajectories
+
+                # Save molecule directly to SDF file
+                if mol is not None:
+                    if imol == 0:
+                        Chem.MolToMolFile(mol, self.args.output)
+                    else:
+                        with Chem.SDWriter(self.args.output, append=True) as writer:
+                            writer.write(mol)
+
+                imol += 1
+                bar.update(1)
+
+            tqdm.write(f'Finished sampling for {name}')
+            tqdm.write(f'Generated molecules: {imol}')
+            tqdm.write(f'Output file: {self.args.output}')
+            tqdm.write(f'Duration: {time.time() - start_time}')
+    
+    def prepare_dataset(self, pocket_path, mol_size):
+        pocket_data = read_pocket(pocket_path)
+        if pocket_data is None:
+            return None
+        
+        pocket_pos, pocket_one_hot, pocket_edge_index, pocket_edge_attr = pocket_data
+        
+        # Design2 mode: create empty ligand data for generation (NumPy arrays expected by merge function)
+        # We'll generate the ligand from scratch based on the pocket
+        ligand_pos = np.zeros((mol_size, 3), dtype=np.float32)
+        ligand_one_hot = np.zeros((mol_size, const.N_ATOM_TYPES), dtype=np.float32)
+        ligand_edge_index = np.zeros((2, 0), dtype=np.int64)
+        ligand_edge_attr = np.zeros((0, const.N_BOND_TYPES), dtype=np.float32)
+        
+        merged_data = merge_pocket_ligand_graphs_design2(
+            pocket_pos=pocket_pos,
+            pocket_one_hot=pocket_one_hot,
+            pocket_edge_index=pocket_edge_index,
+            pocket_edge_attr=pocket_edge_attr,
+            ligand_pos=ligand_pos,
+            ligand_one_hot=ligand_one_hot,
+            ligand_edge_index=ligand_edge_index,
+            ligand_edge_attr=ligand_edge_attr,
+            device=self.device
+        )
+        
+        return create_simple_dataset(merged_data, self.device)
+
 if __name__ == '__main__':
     args = parser.parse_args()
 
@@ -450,33 +710,30 @@ if __name__ == '__main__':
     if not args.output.endswith('.sdf'):
         raise ValueError('Output file must end with .sdf')
 
-    # Validate mode-specific requirements
+    # Mode-specific validation
     if args.mode == 'docking' and args.ligand is None:
-        raise ValueError('ligand argument is required for docking mode')
+        raise ValueError("Ligand file is required for docking mode")
+    elif args.mode in ['design3', 'design2'] and args.ligand is not None:
+        print(f"Warning: Ligand file '{args.ligand}' provided but not needed for {args.mode} mode")
+
+    # Get mode class and create instance
+    ModeClass = get_mode_class(args.mode)
+    if ModeClass is None:
+        raise ValueError(f'Unknown mode: {args.mode}')
     
     # Set default model based on mode if not provided
     if args.model is None:
-        if args.mode == 'design':
-            # args.model = './models/moad_design_bs64_date28-08_time19-57-41.041115/last.ckpt'
-            args.model = './models/moad_design_bs64_date06-09_time23-59-59.561088/last.ckpt'
-        else:  # docking mode
-            args.model = './models/moad_docking_bs64_date04-09_time11-32-46.213997/last.ckpt'
-            # args.model = './models/moad_docking_bs64_date28-08_time19-57-25.340004/last.ckpt'
+        if args.mode == 'design3':
+            args.model = './models/moad_design3_bs64_date09-09_time13-48-13.584850/last.ckpt'
+        elif args.mode == 'docking':
+            args.model = './models/moad_docking_bs64_date09-09_time13-34-32.862806/last.ckpt'
+        elif args.mode == 'design2':
+            args.model = './models/moad_design2_bs64_date10-09_time13-05-15.157871/last.ckpt'
     
     print(f'Using model: {args.model}')
     
-    # Prepare dataset from pocket
-    dataset = prepare_single_dataset(args.pocket, device, mode=args.mode, ligand_path=args.ligand, mol_size=args.size)
-
-    design_ligands(
-        dataset=dataset,
-        model=args.model,
-        output_file=args.output,
-        n_samples=args.n_samples,
-        mol_size=args.size,
-        random_seed=args.random_seed,
-        trajectory=args.trajectory,
-        device=device,
-        mode=args.mode,
-        ligand_path=args.ligand
-    )
+    # Create mode instance with args
+    mode_instance = ModeClass(device, args)
+    
+    # Run the mode
+    mode_instance.run()

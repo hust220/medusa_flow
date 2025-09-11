@@ -8,7 +8,7 @@ from tqdm import tqdm
 
 from src import metrics, utils
 from src.const import N_RESIDUE_TYPES
-from src.flow_matching import FlowMatching
+from src.flow_matching import FlowMatching3D, FlowMatching2D
 from src.datasets import (
     get_dataloader, collate
 )
@@ -34,19 +34,20 @@ class MedusaFlowModel(pl.LightningModule):
         self.test_epochs = kwargs['test_epochs']
         self.n_stability_samples = kwargs['n_stability_samples']
         self.log_iterations = kwargs['log_iterations']
-        self.samples_dir = kwargs['samples_dir']
         self.data_augmentation = kwargs['data_augmentation']
         self.center_of_mass = kwargs['center_of_mass']
-        self.dataset = kwargs['dataset']
+        self.dataset = kwargs['dataset_class']
         self.table_name = kwargs['table_name']
 
         self.validation_step_outputs = []
         self.training_step_outputs = []
         self.test_step_outputs = []
 
-        self.num_classes = kwargs['dataset'].node_nf
+        self.num_classes = kwargs['dataset_class'].node_nf
         
-        self.flow_matching = FlowMatching(**kwargs)
+        # Use the model_class from the datasets_dict mapping
+        model_class = kwargs['model_class']
+        self.model = model_class(**kwargs)
 
     def setup(self, stage: Optional[str] = None):            
         if stage == 'fit':
@@ -79,25 +80,27 @@ class MedusaFlowModel(pl.LightningModule):
         return get_dataloader(self.test_dataset, self.batch_size, collate_fn=collate_fn)
 
     def forward(self, data, training):
-        x = data['positions']
+        if 'positions' in data:
+            x = data['positions']
 
-        node_mask = data['node_mask']
-        node_sample_mask = data['node_sample_mask']
+            node_mask = data['node_mask']
+            node_sample_mask = data['node_sample_mask']
 
-        center_of_mass_mask = ~node_sample_mask & node_mask
-        center_of_mass_mask = torch.where(center_of_mass_mask.sum(dim=1, keepdim=True) == 0, torch.ones_like(center_of_mass_mask), center_of_mass_mask)
-        center_of_mass_mask *= node_mask
+            # Create center of mass mask (protein nodes that are not sampled)
+            center_of_mass_mask = (1 - node_sample_mask) * node_mask
+            center_of_mass_mask = torch.where(center_of_mass_mask.sum(dim=1, keepdim=True) == 0, torch.ones_like(center_of_mass_mask), center_of_mass_mask)
+            center_of_mass_mask *= node_mask
 
-        x = utils.remove_partial_mean_with_mask(x, node_mask, center_of_mass_mask)
-        utils.assert_partial_mean_zero_with_mask(x, node_mask, center_of_mass_mask)
+            x = utils.remove_partial_mean_with_mask(x, node_mask, center_of_mass_mask)
+            utils.assert_partial_mean_zero_with_mask(x, node_mask, center_of_mass_mask)
 
-        # Applying random rotation
-        if training and self.data_augmentation:
-            x = utils.random_rotation(x)
+            # Applying random rotation
+            if training and self.data_augmentation:
+                x = utils.random_rotation(x)
 
-        data['positions'] = x
+            data['positions'] = x
 
-        return self.flow_matching.forward(data)
+        return self.model.forward(data)
 
     def training_step(self, data, *args):
         loss = self.forward(data, training=True)
@@ -146,34 +149,12 @@ class MedusaFlowModel(pl.LightningModule):
 
         self.test_step_outputs = []
 
-    def sample_chain(self, template_data, keep_frames=None):
-        x = template_data['positions']
-
-        node_mask = template_data['node_mask']
-        node_sample_mask = template_data['node_sample_mask']
-
-        center_of_mass_mask = ~node_sample_mask & node_mask
-        center_of_mass_mask = torch.where(center_of_mass_mask.sum(dim=1, keepdim=True) == 0, torch.ones_like(center_of_mass_mask), center_of_mass_mask)
-        center_of_mass_mask *= node_mask
-
-        # Remove center of mass
-        x_masked = x * center_of_mass_mask
-        N = center_of_mass_mask.sum(1, keepdims=True)
-        mean = torch.sum(x_masked, dim=1, keepdim=True) / N
-        mean = mean * node_mask
-        x = x - mean
-
-        template_data['positions'] = x
-
-        pred, chain = self.flow_matching.sample_chain(template_data, keep_frames=keep_frames)
-
-        pred[:,:,:3] = pred[:,:,:3] + mean
-        chain[:,:,:,:3] = chain[:,:,:,:3] + mean
-
-        return pred, chain
-
+    def sample_chain(self, template_data, keep_frames=None, steps=None):
+        # x processing is now handled in self.model.sample_chain
+        return self.model.sample_chain(template_data, keep_frames=keep_frames, steps=steps)
+        
     def configure_optimizers(self):
-        return torch.optim.AdamW(self.flow_matching.parameters(), lr=self.lr, amsgrad=True, weight_decay=1e-12)
+        return torch.optim.AdamW(self.model.parameters(), lr=self.lr, amsgrad=True, weight_decay=1e-12)
 
     def compute_best_validation_metrics(self):
         loss = self.metrics[f'validity_and_connectivity/val']

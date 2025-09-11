@@ -1,1 +1,1 @@
-python medusa_flow.py 2req_pocket.pdb 2req_0.mol docking_output.sdf --mode docking --n_samples 1  --trajectory docking_trajectory.pdb
+python medusa_flow.py 2req_pocket.pdb 2req_0.mol docking_output.sdf --mode docking --n_samples 1 --steps 500 --trajectory docking_trajectory.pdb

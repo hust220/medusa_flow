@@ -1,0 +1,40 @@
+# Basic settings
+exp_name: 'moad_design3'
+checkpoints: models
+logs: logs
+device: gpu
+log_iterations: 20
+wandb_entity: null
+enable_progress_bar: True
+
+# Dataset settings
+dataset: design3
+table_name: moad_dataset
+
+# Training parameters
+lr: 2.0e-4
+batch_size: 64
+n_epochs: 1000
+test_epochs: 20
+n_stability_samples: 1
+
+# Flow matching parameters
+flow_matching_steps: 100
+flow_matching_sigma: 0
+time_sampling_power: 2
+
+# EGNN parameters
+n_layers: 12
+nf: 64
+activation: silu
+attention: False
+norm_constant: 0.000001
+normalization_factor: 100
+aggregation_method: 'sum'
+normalization: batch_norm
+
+# Data processing parameters
+data_augmentation: True
+center_of_mass: fragments
+normalize_factors: [1, 4, 10]
+centering: False

@@ -127,8 +127,8 @@ def parse_pocket_from_pdb(pdb_content, distance_cutoff=6.0):
     
     return pocket_coords, pocket_one_hot, edge_index, edge_attr
 
-def merge_pocket_ligand_graphs_design(pocket_pos, pocket_one_hot, pocket_edge_index, pocket_edge_attr,
-                                    ligand_pos, ligand_one_hot, ligand_edge_index, ligand_edge_attr, device, coords_only=True):
+def merge_pocket_ligand_graphs_design3(pocket_pos, pocket_one_hot, pocket_edge_index, pocket_edge_attr,
+                                      ligand_pos, ligand_one_hot, ligand_edge_index, ligand_edge_attr, device, coords_only=False):
     """Merge pocket and ligand graphs for design mode
     
     Args:
@@ -237,6 +237,105 @@ def merge_pocket_ligand_graphs_design(pocket_pos, pocket_one_hot, pocket_edge_in
         'edge_sample_mask': torch.tensor(edge_sample_mask, dtype=const.TORCH_FLOAT, device=device),  # (E,)
     }
 
+def merge_pocket_ligand_graphs_design2(pocket_pos, pocket_one_hot, pocket_edge_index, pocket_edge_attr,
+                                       ligand_pos, ligand_one_hot, ligand_edge_index, ligand_edge_attr, device):
+    n_p = pocket_pos.shape[0]
+    n_l = ligand_pos.shape[0]
+
+    pocket_one_hot_padded = np.concatenate([pocket_one_hot, np.zeros((n_p, ligand_one_hot.shape[1]))], axis=1)
+    ligand_one_hot_padded = np.concatenate([np.zeros((n_l, pocket_one_hot.shape[1])), ligand_one_hot], axis=1)
+    one_hot = np.concatenate([pocket_one_hot_padded, ligand_one_hot_padded], axis=0)
+
+    node_sample_mask = np.zeros(n_p + n_l)
+    node_sample_mask[n_p:] = 1.0
+    
+    node_mask = np.ones(n_p + n_l)  # all nodes are valid
+    node_attr = np.ones((n_p + n_l, 1))
+
+    # build sparse edge_index, edge_attr, edge_feat
+    edge_index_list = []
+    edge_feat_list = []
+    edge_attr_list = []
+    edge_sample_mask_list = []
+    
+    # pocket internal edges (excluded from edge_sample_mask)
+    for i in range(pocket_edge_index.shape[1]):
+        i1 = pocket_edge_index[0, i].item()
+        i2 = pocket_edge_index[1, i].item()
+        edge_index_list.append([i1, i2])
+        # edge_attr: [is_backbone, is_pocket_mol, is_mol_mol] (no distance for 2D)
+        edge_attr = [float(pocket_edge_attr[i][1]), 0.0, 0.0]  # [is_backbone, is_pocket_mol, is_mol_mol]
+        edge_attr_list.append(edge_attr)
+        # edge_feat: [is_single, is_double, is_triple, is_aromatic, is_unknown, is_no_bond] (no distance features)
+        bond_features = np.zeros(const.N_BOND_TYPES)  # no bond type for protein internal edges
+        is_no_bond = np.array([0.0])  # protein internal edges are not "no bond"
+        edge_feat = np.concatenate([bond_features, is_no_bond])
+        edge_feat_list.append(edge_feat)
+        edge_sample_mask_list.append(0)  # protein internal edges are not sampled
+
+    # ligand internal edges - fully connected (included in edge_sample_mask)
+    l_offset = n_p
+    for i in range(n_l):
+        for j in range(i + 1, n_l):
+            i1 = i + l_offset
+            i2 = j + l_offset
+            edge_index_list.append([i1, i2])
+            edge_index_list.append([i2, i1])  # bidirectional
+
+            # edge_attr: [is_backbone, is_pocket_mol, is_mol_mol] (no distance for 2D)
+            edge_attr_list.append([0.0, 0.0, 1.0])  # is_mol_mol=1
+            edge_attr_list.append([0.0, 0.0, 1.0])  # is_mol_mol=1
+            
+            # Check if this pair has a bond in the original ligand
+            has_bond = False
+            bond_features = np.zeros(const.N_BOND_TYPES)
+            for k in range(ligand_edge_index.shape[1]):
+                if ((ligand_edge_index[0, k].item() == i and ligand_edge_index[1, k].item() == j) or
+                    (ligand_edge_index[0, k].item() == j and ligand_edge_index[1, k].item() == i)):
+                    bond_features = ligand_edge_attr[k][:]
+                    has_bond = True
+                    break
+            
+            # edge_feat: [is_single, is_double, is_triple, is_aromatic, is_unknown, is_no_bond]
+            is_no_bond = np.array([0.0]) if has_bond else np.array([1.0])
+            edge_feat = np.concatenate([bond_features, is_no_bond])
+            edge_feat_list.append(edge_feat)
+            edge_feat_list.append(edge_feat)  # same for both directions
+            edge_sample_mask_list.append(1)  # ligand internal edges are sampled
+            edge_sample_mask_list.append(1)  # ligand internal edges are sampled
+
+    # cross edges between protein and ligand (included in edge_sample_mask)
+    for i in range(n_p):
+        for j in range(n_l):
+            edge_index_list.append([i, n_p + j])
+            edge_index_list.append([n_p + j, i])
+            # edge_attr: [is_backbone, is_pocket_mol, is_mol_mol] (no distance for 2D)
+            edge_attr_list.extend([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]])  # is_pocket_mol=1
+            # edge_feat: [is_single, is_double, is_triple, is_aromatic, is_unknown, is_no_bond] (no distance features)
+            bond_features = np.zeros(const.N_BOND_TYPES)  # no bond type for cross edges
+            is_no_bond = np.array([0.0])  # cross edges are not "no bond"
+            edge_feat = np.concatenate([bond_features, is_no_bond])
+            edge_feat_list.extend([edge_feat, edge_feat])  # bidirectional edges
+            edge_sample_mask_list.extend([1, 1])  # cross edges are sampled
+
+    edge_index = np.array(edge_index_list)  # (E, 2)
+    edge_feat = np.array(edge_feat_list)  # (E, N_BOND_TYPES + 1) - 2D format: [bond_types, is_no_bond]
+    edge_attr = np.array(edge_attr_list)  # (E, 3) - 2D format: [is_backbone, is_pocket_mol, is_mol_mol]
+    edge_mask = np.ones(len(edge_index_list))  # all edges are valid
+    edge_sample_mask = np.array(edge_sample_mask_list)  # (E,)
+
+    return {
+        'one_hot': torch.tensor(one_hot, dtype=const.TORCH_FLOAT, device=device),            # (N, D)
+        'node_attr': torch.tensor(node_attr, dtype=const.TORCH_FLOAT, device=device),        # (N, 1)
+        'edge_index': torch.tensor(edge_index, dtype=const.TORCH_INT, device=device),      # (E, 2)
+        'edge_feat': torch.tensor(edge_feat, dtype=const.TORCH_FLOAT, device=device),        # (E, N_BOND_TYPES + 1)
+        'edge_attr': torch.tensor(edge_attr, dtype=const.TORCH_FLOAT, device=device),        # (E, 3)
+        'node_mask': torch.tensor(node_mask, dtype=const.TORCH_FLOAT, device=device),        # (N,)
+        'node_sample_mask': torch.tensor(node_sample_mask, dtype=const.TORCH_FLOAT, device=device),  # (N,)
+        'edge_mask': torch.tensor(edge_mask, dtype=const.TORCH_FLOAT, device=device),        # (E,)
+        'edge_sample_mask': torch.tensor(edge_sample_mask, dtype=const.TORCH_FLOAT, device=device),  # (E,)
+    }
+
 def merge_pocket_ligand_graphs_docking(pocket_pos, pocket_one_hot, pocket_edge_index, pocket_edge_attr,
                                      ligand_pos, ligand_one_hot, ligand_edge_index, ligand_edge_attr, device):
     """Merge pocket and ligand graphs for docking mode"""
@@ -247,11 +346,9 @@ def merge_pocket_ligand_graphs_docking(pocket_pos, pocket_one_hot, pocket_edge_i
 
     one_hot = np.ones((n_p + n_l, 1))
 
-    protein_mask = np.zeros(n_p + n_l)
-    ligand_mask = np.zeros(n_p + n_l)
+    node_sample_mask = np.zeros(n_p + n_l)  # ligand_mask is node_sample_mask
     node_mask = np.ones(n_p + n_l)  # all nodes are valid
-    protein_mask[:n_p] = 1.0
-    ligand_mask[n_p:] = 1.0
+    node_sample_mask[n_p:] = 1.0  # only ligand nodes are sampled
 
     node_attr_protein = np.concatenate([pocket_one_hot, np.zeros((n_p, ligand_one_hot.shape[1]))], axis=1)
     node_attr_ligand = np.concatenate([np.zeros((n_l, pocket_one_hot.shape[1])), ligand_one_hot], axis=1)
@@ -259,48 +356,67 @@ def merge_pocket_ligand_graphs_docking(pocket_pos, pocket_one_hot, pocket_edge_i
 
     edge_index_list = []
     edge_attr_list = []
+    edge_sample_mask_list = []
     
-    # pocket internal edges
+    # pocket internal edges (excluded from edge_sample_mask)
     for i in range(pocket_edge_index.shape[1]):
         i1 = pocket_edge_index[0, i].item()
         i2 = pocket_edge_index[1, i].item()
         edge_index_list.append([i1, i2])
-        # edge: [distance, is_backbone, is_pocket_mol, bond_features(5)]
-        edge_attr = np.concatenate([pocket_edge_attr[i], np.zeros(6)])
+        # edge_attr: [distance, is_backbone, is_pocket_mol, bond_features(5), is_no_bond]
+        edge_attr = np.concatenate([pocket_edge_attr[i], np.zeros(6), [0]])  # is_no_bond=0 for protein internal edges
         edge_attr_list.append(edge_attr)
+        edge_sample_mask_list.append(0)  # protein internal edges are not sampled
 
-    # ligand internal edges
+    # ligand internal edges (fully connected, included in edge_sample_mask)
     l_offset = n_p
-    for e in range(ligand_edge_index.shape[1]):
-        i = ligand_edge_index[0, e].item() + l_offset
-        j = ligand_edge_index[1, e].item() + l_offset
-        edge_index_list.append([i, j])
-        # Edge feature: [distance, is_backbone, is_pocket_mol, bond_features(5)]
-        edge_attr_list.append(np.concatenate([np.zeros(3), ligand_edge_attr[e]]))
+    for i in range(n_l):
+        for j in range(n_l):
+            if i != j:  # no self-loops
+                edge_index_list.append([i + l_offset, j + l_offset])
+                # Check if this pair has a bond in the original ligand_edge_index
+                has_bond = False
+                bond_features = np.zeros(const.N_BOND_TYPES)
+                for e in range(ligand_edge_index.shape[1]):
+                    if (ligand_edge_index[0, e].item() == i and ligand_edge_index[1, e].item() == j) or \
+                       (ligand_edge_index[0, e].item() == j and ligand_edge_index[1, e].item() == i):
+                        has_bond = True
+                        bond_features = ligand_edge_attr[e]
+                        break
+                
+                # edge_attr: [distance, is_backbone, is_pocket_mol, bond_features(5), is_no_bond]
+                is_no_bond = 0.0 if has_bond else 1.0
+                edge_attr = np.concatenate([np.zeros(3), bond_features, [is_no_bond]])
+                edge_attr_list.append(edge_attr)
+                edge_sample_mask_list.append(1)  # ligand internal edges are sampled
 
-    # cross edges between protein and ligand
+    # cross edges between protein and ligand (included in edge_sample_mask)
     for i in range(n_p):
         for j in range(n_l):
             edge_index_list.append([i, n_p + j])
             edge_index_list.append([n_p + j, i])
-            # Edge feature: [distance, is_backbone, is_pocket_mol, bond_features(5)]
-            edge_attr_list.append([0, 0, 1, 0, 0, 0, 0, 0])
-            edge_attr_list.append([0, 0, 1, 0, 0, 0, 0, 0])
+            # edge_attr: [distance, is_backbone, is_pocket_mol, bond_features(5), is_no_bond]
+            edge_attr_list.append([0, 0, 1, 0, 0, 0, 0, 0, 0])  # is_no_bond=0 for cross edges
+            edge_attr_list.append([0, 0, 1, 0, 0, 0, 0, 0, 0])  # is_no_bond=0 for cross edges
+            edge_sample_mask_list.extend([1, 1])  # cross edges are sampled
 
     edge_index = np.array(edge_index_list)  # (E, 2)
-    edge_attr = np.array(edge_attr_list)  # (E, 8)
+    edge_attr = np.array(edge_attr_list)  # (E, 9) - [distance, is_backbone, is_pocket_mol, bond_features(5), is_no_bond]
+    edge_feat = np.ones((len(edge_index_list), 1))  # (E, 1) - simple edge features set to 1
     edge_mask = np.ones(len(edge_index_list))  # all edges are valid
+    edge_sample_mask = np.array(edge_sample_mask_list)  # (E,)
 
     return {
         'positions': torch.tensor(positions, dtype=const.TORCH_FLOAT, device=device),        # (N, 3)
         'one_hot': torch.tensor(one_hot, dtype=const.TORCH_FLOAT, device=device),            # (N, 1)
-        'protein_mask': torch.tensor(protein_mask, dtype=const.TORCH_FLOAT, device=device),  # (N,)
-        'ligand_mask': torch.tensor(ligand_mask, dtype=const.TORCH_FLOAT, device=device),    # (N,)
-        'node_mask': torch.tensor(node_mask, dtype=const.TORCH_FLOAT, device=device),        # (N,)
-        'node_attr': torch.tensor(node_attr, dtype=const.TORCH_FLOAT, device=device),        # (N, D)
         'edge_index': torch.tensor(edge_index, dtype=const.TORCH_INT, device=device),      # (E, 2)
-        'edge_attr': torch.tensor(edge_attr, dtype=const.TORCH_FLOAT, device=device),        # (E, 8)
+        'edge_feat': torch.tensor(edge_feat, dtype=const.TORCH_FLOAT, device=device),        # (E, 2 + N_BOND_TYPES + 1)
+        'node_attr': torch.tensor(node_attr, dtype=const.TORCH_FLOAT, device=device),        # (N, D)
+        'edge_attr': torch.tensor(edge_attr, dtype=const.TORCH_FLOAT, device=device),        # (E, 9)
+        'node_mask': torch.tensor(node_mask, dtype=const.TORCH_FLOAT, device=device),        # (N,)
         'edge_mask': torch.tensor(edge_mask, dtype=const.TORCH_FLOAT, device=device),        # (E,)
+        'node_sample_mask': torch.tensor(node_sample_mask, dtype=const.TORCH_FLOAT, device=device),  # (N,)
+        'edge_sample_mask': torch.tensor(edge_sample_mask, dtype=const.TORCH_FLOAT, device=device),  # (E,)
     }
 
 class BaseDataset(Dataset):
@@ -387,18 +503,18 @@ def compute_l2_loss(true_features, pred_features, sample_mask):
     loss = masked_error.sum() / (normalization.sum() + 1e-8)
     return loss
 
-class DesignDataset(BaseDataset):
+class Design3Dataset(BaseDataset):
     node_nf = const.N_ATOM_TYPES + const.N_RESIDUE_TYPES
     edge_nf = 2 + const.N_BOND_TYPES + 1  # distance_<8A + distance_>=8A + bond types + is_no_bond
     node_attr_nf = 1
-    edge_attr_nf = 0
+    edge_attr_nf = 4  # [distance, is_backbone, is_pocket_mol, is_mol_mol]
 
     def __init__(self, device=None, split='train', table_name='moad_dataset'):
         super().__init__(device, split, table_name)
-    
+
     @staticmethod
-    def compute_node_loss(v_t_true, v_t_pred, node_sample_mask):
-        return compute_l2_loss(v_t_true, v_t_pred, node_sample_mask)
+    def compute_loss(**kwargs):
+        return compute_l2_loss(kwargs['v_t'], kwargs['v_t_pred'], kwargs['node_sample_mask'])
 
     @staticmethod
     def compute_edge_loss(edge_feat_true, edge_feat_pred, edge_sample_mask):
@@ -428,7 +544,39 @@ class DesignDataset(BaseDataset):
         data = self._load_graph_data(item_id)
         
         # Use the new merge function
-        merged_data = merge_pocket_ligand_graphs_design(
+        merged_data = merge_pocket_ligand_graphs_design3(
+            pocket_pos=data['pocket_coords'],
+            pocket_one_hot=data['pocket_one_hot'],
+            pocket_edge_index=data['pocket_edge_index'],
+            pocket_edge_attr=data['pocket_edge_attr'],
+            ligand_pos=data['ligand_coords'],
+            ligand_one_hot=data['ligand_one_hot'],
+            ligand_edge_index=data['ligand_edge_index'],
+            ligand_edge_attr=data['ligand_edge_attr'],
+            device=self.device
+        )
+        
+        merged_data['name'] = name
+        return merged_data
+
+class Design2Dataset(BaseDataset):
+    node_nf = const.N_ATOM_TYPES + const.N_RESIDUE_TYPES
+    edge_nf = const.N_BOND_TYPES + 1  # bond types + is_no_bond (no distance features for 2D)
+    node_attr_nf = 1
+    edge_attr_nf = 3  # [is_backbone, is_pocket_mol, is_mol_mol] (no distance for 2D)
+
+    def __init__(self, device=None, split='train', table_name='moad_dataset'):
+        super().__init__(device, split, table_name)
+    
+    def __getitem__(self, idx):
+        actual_idx = self.valid_indices[idx]
+        item_id = self.ids[actual_idx]
+        name = self.names[actual_idx]
+
+        data = self._load_graph_data(item_id)
+        
+        # Use the new merge function for 2D (no distance features)
+        merged_data = merge_pocket_ligand_graphs_design2(
             pocket_pos=data['pocket_coords'],
             pocket_one_hot=data['pocket_one_hot'],
             pocket_edge_index=data['pocket_edge_index'],
@@ -445,22 +593,16 @@ class DesignDataset(BaseDataset):
 
 class DockingDataset(BaseDataset):
     node_nf = 1
-    edge_nf = 3 + const.N_BOND_TYPES
+    edge_nf = 1  # simple edge features set to 1
     node_attr_nf = const.N_ATOM_TYPES + const.N_RESIDUE_TYPES
-    edge_attr_nf = 0
+    edge_attr_nf = 4 + const.N_BOND_TYPES  # [distance, is_backbone, is_pocket_mol, bond_features(5), is_no_bond]
     
     def __init__(self, device=None, split='train', table_name='moad_dataset'):
         super().__init__(device, split, table_name)
-    
-    @staticmethod
-    def compute_node_loss(v_t_true, v_t_pred, node_sample_mask):
-        """Compute node loss: L2 loss for all features"""
-        return compute_l2_loss(v_t_true, v_t_pred, node_sample_mask)
 
     @staticmethod
-    def compute_edge_loss(edge_feat_true, edge_feat_pred, edge_sample_mask):
-        """Compute edge loss for docking: L2 loss (simpler structure)"""
-        return compute_l2_loss(edge_feat_true, edge_feat_pred, edge_sample_mask)
+    def compute_loss(**kwargs):
+        return compute_l2_loss(kwargs['v_t'], kwargs['v_t_pred'], kwargs['node_sample_mask'])
 
     def __getitem__(self, idx):
         actual_idx = self.valid_indices[idx]
@@ -517,10 +659,10 @@ def test_dataset(table_name='moad_dataset'):
     try:
         print(f"Testing datasets with table: {table_name}...")
         
-        # Test DesignDataset
-        print("\n--- Testing DesignDataset ---")
-        design_dataset = DesignDataset(split='train', table_name=table_name)
-        print(f"DesignDataset size: {len(design_dataset)}")
+        # Test Design3Dataset
+        print("\n--- Testing Design3Dataset ---")
+        design_dataset = Design3Dataset(split='train', table_name=table_name)
+        print(f"Design3Dataset size: {len(design_dataset)}")
         
         if len(design_dataset) > 0:
             sample = design_dataset[0]
@@ -557,7 +699,7 @@ def test_dataset(table_name='moad_dataset'):
                     print(f"  {key}: {value.shape}")
                 else:
                     print(f"  {key}: {type(value)} - length {len(value)}")
-        
+
         print("\nDataset test completed successfully!")
         
     except Exception as e:

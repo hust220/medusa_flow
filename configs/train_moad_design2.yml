@@ -1,5 +1,5 @@
 # Basic settings
-exp_name: 'moad_design'
+exp_name: 'moad_design2'
 checkpoints: models
 logs: logs
 device: gpu
@@ -8,11 +8,8 @@ wandb_entity: null
 enable_progress_bar: True
 
 # Dataset settings
-dataset_type: design
+dataset: design2
 table_name: moad_dataset
-
-# Model settings
-model: egnn_dynamics
 
 # Training parameters
 lr: 2.0e-4
@@ -21,13 +18,19 @@ n_epochs: 1000
 test_epochs: 20
 n_stability_samples: 1
 
-# Flow matching parameters
+# DeFoG-style sampling parameters for FlowMatching2D
+defog_sample_steps: 1000   # DeFoG sample_steps
+defog_eta: 0.0             # stochasticity
+defog_omega: 0.0           # target guidance
+defog_time_distortion: identity
+
+# (keep legacy FM params for other modes; not used by DeFoG-2D path)
 flow_matching_steps: 100
 flow_matching_sigma: 0
-time_sampling_power: 0
+time_sampling_power: 2
 
 # EGNN parameters
-n_layers: 8
+n_layers: 12
 nf: 64
 activation: silu
 attention: False
@@ -40,3 +43,4 @@ normalization: batch_norm
 data_augmentation: True
 center_of_mass: fragments
 normalize_factors: [1, 4, 10]
+centering: False
