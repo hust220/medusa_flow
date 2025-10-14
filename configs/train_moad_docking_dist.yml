@@ -1,0 +1,45 @@
+# Configuration for DockingDist dataset with DFM model
+# This configuration uses discrete flow matching for distance-based molecular generation
+
+# Experiment settings
+exp_name: docking_dist
+seed: 42
+
+# Dataset configuration
+dataset: docking_dist
+table_name: moad_dataset
+discretization: b12  # distance discretization scheme
+
+# Model configuration
+model: dfm  # Use DFM (Discrete Flow Matching) model
+scheduler_type: square  # linear or square scheduler
+learning_rate: 1e-2
+
+# Training parameters
+n_epochs: 1000
+batch_size: 32
+lr: 2e-4
+test_epochs: 20
+
+# DFM specific parameters
+flow_matching_steps: 100  # number of timesteps for DFM
+
+# GNN parameters (for discrete features, not coordinates)
+n_layers: 16
+nf: 64
+activation: silu
+attention: true
+normalization_factor: 1
+aggregation_method: sum
+bidirectional: false
+
+# Data processing
+data_augmentation: false
+center_of_mass: fragments
+normalize_factors: [1, 4, 1]
+
+# Logging
+log_iterations: 20
+enable_progress_bar: true
+
+

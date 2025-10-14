@@ -9,10 +9,13 @@ from datetime import datetime
 from pytorch_lightning import Trainer, callbacks, loggers
 
 from src.const import N_ATOM_TYPES, N_RESIDUE_TYPES
-from src.lightning import MedusaFlowModel
+from src.lightning1 import MedusaFlowModel
 from src.utils import disable_rdkit_logging, set_deterministic, Logger, parse_args_with_config
 from src.datasets import DockingDataset, Design3Dataset, Design2Dataset
-from src.flow_matching import FlowMatching3D, FlowMatching2D
+from src.datasets.docking_dist import DockingDist
+from src.datasets.config import DATASET_CONFIGS
+from src.cfm3d import CFM3D
+from src.dfm import DFM
 
 def find_last_checkpoint(checkpoints_dir):
     epoch2fname = [
@@ -78,9 +81,10 @@ def main(args):
     wandb_logger = init_wandb(args, 'medusa_flow', experiment)
 
     datasets_dict = {
-        'docking': (DockingDataset, FlowMatching3D),
-        'design3': (Design3Dataset, FlowMatching3D),
-        'design2': (Design2Dataset, FlowMatching2D),
+        'docking': (DockingDataset, CFM3D),
+        'design3': (Design3Dataset, CFM3D),
+        'design2': (Design2Dataset, CFM3D),
+        'docking_dist': (DockingDist, DFM),
     }
 
     # Convert Namespace to dict for **args unpacking
@@ -94,15 +98,13 @@ def main(args):
     dataset_class, model_class = datasets_dict[args.dataset]
     args_dict['dataset_class'] = dataset_class
     args_dict['model_class'] = model_class
-    args_dict['table_name'] = getattr(args, 'table_name', 'moad_dataset')
-
-    args_dict['hidden_nf'] = args_dict['nf']
-    args_dict['in_node_nf'] = dataset_class.node_nf
-    args_dict['out_node_nf'] = dataset_class.node_nf
-    args_dict['in_edge_nf'] = dataset_class.edge_nf
-    args_dict['out_edge_nf'] = dataset_class.edge_nf
-    args_dict['node_attr_nf'] = dataset_class.node_attr_nf
-    args_dict['edge_attr_nf'] = dataset_class.edge_attr_nf
+    
+    # Get dataset configuration from DATASET_CONFIGS
+    dataset_config = DATASET_CONFIGS[args.dataset]
+    
+    # Add dataset config parameters to args_dict
+    for key, value in dataset_config.items():
+        args_dict[key] = value
     
     medusa_flow_model = MedusaFlowModel(**args_dict)
 
@@ -152,6 +154,10 @@ if __name__ == '__main__':
     p.add_argument('--flow_matching_steps', type=int, default=500)
     p.add_argument('--flow_matching_sigma', type=float, default=0.1, help='noise level for flow matching')
     p.add_argument('--time_sampling_power', type=float, default=0.0, help='power for time sampling weights')
+    
+    # DFM (Discrete Flow Matching) parameters
+    p.add_argument('--scheduler_type', type=str, default='square', help='scheduler type: linear | square')
+    p.add_argument('--learning_rate', type=float, default=1e-2, help='learning rate for DFM')
 
     # Training parameters
     p.add_argument('--n_epochs', type=int, default=200)
@@ -177,8 +183,9 @@ if __name__ == '__main__':
     p.add_argument('--normalize_factors', type=eval, default=[1, 4, 1], help='normalize factors for [x, categorical, integer]')
     
     # Dataset parameters
-    p.add_argument('--dataset', type=str, default='docking', help='docking | design3 | design2')
+    p.add_argument('--dataset', type=str, default='docking', help='docking | design3 | design2 | docking_dist')
     p.add_argument('--table_name', type=str, default='moad_dataset', help='database table name')
+    p.add_argument('--discretization', type=str, default='b12', help='distance discretization scheme for docking_dist')
     
     # Logging parameters
     p.add_argument('--wandb_entity', type=str, default=None, help='Entity (project) name')

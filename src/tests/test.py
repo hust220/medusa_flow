@@ -16,7 +16,8 @@ sys.path.append(str(project_root))
 
 import src
 from src.molecule_builder import build_molecule, build_molecules
-from src.datasets import parse_molecule, get_pocket, ProteinLigandDataset, get_dataloader, collate
+from src.datasets import parse_molecule_from_rdkit, parse_pocket_from_pdb, get_dataloader, collate
+from src.datasets import Design3Dataset, Design2Dataset, DockingDataset
 from src.metrics import is_valid
 from src import const
 
@@ -30,7 +31,7 @@ def rebuild_molecule(smiles):
     AllChem.EmbedMolecule(mol)
     mol = Chem.RemoveHs(mol)
     # Chem.UFFOptimizeMolecule(mol)
-    pos, one_hot = parse_molecule(mol)
+    pos, one_hot = parse_molecule_from_rdkit(mol)
     pos = torch.tensor(pos)
     one_hot = torch.tensor(one_hot)
     one_hot = one_hot[:,const.N_RESIDUE_TYPES:]
@@ -40,10 +41,10 @@ def rebuild_molecule(smiles):
 
 def test_build_molecules():
     print(os.path.join(project_root, 'datasets'))
-    ds = ProteinLigandDataset(
-        data_path=os.path.join(project_root, 'datasets'),
-        prefix='MOAD_val',
-        device='cpu'
+    ds = Design3Dataset(
+        device='cpu',
+        split='val',
+        table_name='moad_dataset'
     )
     dataloader = get_dataloader(
         ds, batch_size=1, collate_fn=collate
